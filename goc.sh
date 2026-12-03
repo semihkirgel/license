@@ -1,0 +1,464 @@
+#!/bin/bash
+set -u
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+UYGULA=0; TRIM=0
+for a in "$@"; do
+  case $a in
+    --uygula) UYGULA=1 ;;
+    --trim) TRIM=1 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    *) echo "bilinmeyen secenek: $a (gecerli: --uygula --trim)"; exit 2 ;;
+  esac
+done
+
+R=${RAPOR:-/root/esx-gocu-hazirlik-rapor.txt}
+FSTAB=${FSTAB:-/etc/fstab}
+ZAMAN=$(date +%Y%m%d-%H%M%S)
+YEDEK=/root/esx-gocu-hazirlik-yedek-$ZAMAN
+MODS="virtio_pci virtio_scsi virtio_blk virtio_net"
+DRACUT_CONF=/etc/dracut.conf.d/90-virtio.conf
+LINKDIR=/etc/systemd/network
+LVMDEV=/etc/lvm/devices/system.devices
+EKSIK=0; UYARI=0; YENIDEN_INITRD=0
+
+say()    { printf '%s\n' "$*" | tee -a "$R"; }
+tamam()  { say "[TAMAM] $*"; }
+eksik()  { say "[EKSIK] $*"; EKSIK=$((EKSIK + 1)); }
+uyari()  { say "[UYARI] $*"; UYARI=$((UYARI + 1)); }
+bilgi()  { say "[BILGI] $*"; }
+yap()    { say "  -> $*"; }
+hata()   { say "  !! HATA: $*"; }
+cikti()  { "$@" 2>&1 | sed 's/^/    /' | tee -a "$R"; }
+yedekle(){
+  local f
+  for f in "$@"; do
+    [ -e "$f" ] || continue
+    [ -e "$YEDEK$f" ] && continue
+    mkdir -p "$YEDEK$(dirname "$f")" && cp -a "$f" "$YEDEK$f"
+  done
+}
+
+# ---------- dagitim ----------
+ID=""; ID_LIKE=""; PRETTY_NAME=""
+# shellcheck disable=SC1091
+[ -r /etc/os-release ] && . /etc/os-release
+PRETTY_NAME=${PRETTY_NAME:-bilinmiyor}
+case " $ID $ID_LIKE " in
+  *" rhel "*|*" centos "*|*" fedora "*|*" ol "*|*" almalinux "*|*" rocky "*|*" cloudlinux "*) AILE=el ;;
+  *" debian "*|*" ubuntu "*) AILE=deb ;;
+  *suse*|*" sles "*) AILE=suse ;;
+  *) AILE="" ;;
+esac
+
+# ---------- kernel / initramfs ----------
+kerneller(){
+  local d k
+  for d in /lib/modules/*; do
+    [ -d "$d" ] || continue
+    k=${d##*/}
+    [ -e "/boot/vmlinuz-$k" ] && echo "$k"
+  done
+}
+initrd_yolu(){
+  case $AILE in
+    el) echo "/boot/initramfs-$1.img" ;;
+    deb) echo "/boot/initrd.img-$1" ;;
+    suse) echo "/boot/initrd-$1" ;;
+  esac
+}
+initrd_liste(){ if [ "$AILE" = deb ]; then lsinitramfs "$1" 2>/dev/null; else lsinitrd "$1" 2>/dev/null; fi; }
+gomulu(){ grep -q "/$2\.ko" "/lib/modules/$1/modules.builtin" 2>/dev/null; }
+modul_dosyasi_var(){ [ -n "$(find "/lib/modules/$1" -name "$2.ko*" -print -quit 2>/dev/null)" ]; }
+# initramfs'e eklenmesi gereken (en az bir kernel'de gomulu olmayan) moduller
+gerekli_moduller(){
+  local m k g
+  for m in $MODS; do
+    g=1
+    for k in $(kerneller); do gomulu "$k" "$m" || { g=0; break; }; done
+    [ "$g" = 0 ] && printf '%s ' "$m"
+  done
+}
+# $1 kernel -> initramfs'te eksik moduller (bos = tamam), imaj yoksa IMAJ_YOK
+initrd_eksik(){
+  local k=$1 img liste m eks=""
+  img=$(initrd_yolu "$k")
+  [ -s "$img" ] || { echo IMAJ_YOK; return; }
+  liste=$(initrd_liste "$img")
+  for m in $MODS; do
+    gomulu "$k" "$m" && continue
+    printf '%s\n' "$liste" | grep -q "/$m\.ko" && continue
+    if modul_dosyasi_var "$k" "$m"; then eks="$eks $m"; else eks="$eks $m(kernel'de-yok)"; fi
+  done
+  echo "${eks# }"
+}
+
+kontrol_initrd(){
+  local k e t=0 n=0
+  for k in $(kerneller); do
+    t=$((t + 1))
+    e=$(initrd_eksik "$k")
+    if [ -z "$e" ]; then n=$((n + 1))
+    elif [ "$e" = IMAJ_YOK ]; then uyari "kernel $k: initramfs imaji yok ($(initrd_yolu "$k")); bu kernel'le acilis denenmemeli"
+    else eksik "kernel $k: initramfs'te eksik surucu: $e"
+    fi
+  done
+  if [ "$t" -eq 0 ]; then eksik "kurulu kernel bulunamadi (/lib/modules/* + /boot/vmlinuz-*)"
+  elif [ "$n" -eq "$t" ]; then tamam "initramfs'te virtio suruculeri: $n/$t kernel"
+  fi
+}
+
+duzelt_initrd(){
+  local k e img bos m gm
+  gm=$(gerekli_moduller)
+  case $AILE in
+    el|suse)
+      local eksik_conf=0
+      for m in $gm; do grep -qs "$m" "$DRACUT_CONF" || eksik_conf=1; done
+      if [ "$eksik_conf" = 1 ]; then
+        yedekle "$DRACUT_CONF"
+        mkdir -p /etc/dracut.conf.d
+        printf '# esx-gocu-hazirlik %s: Proxmox (KVM) icin virtio suruculeri hostonly initramfs'"'"'e de girsin\nadd_drivers+=" %s"\n' \
+          "$ZAMAN" "$gm" > "$DRACUT_CONF"
+        yap "$DRACUT_CONF yazildi: $gm"
+      fi ;;
+    deb)
+      for m in $gm; do
+        grep -qx "$m" /etc/initramfs-tools/modules 2>/dev/null && continue
+        yedekle /etc/initramfs-tools/modules
+        echo "$m" >> /etc/initramfs-tools/modules && yap "/etc/initramfs-tools/modules: $m eklendi"
+      done ;;
+  esac
+  bos=$(df -Pm /boot 2>/dev/null | awk 'NR==2 {print $4}')
+  for k in $(kerneller); do
+    e=$(initrd_eksik "$k")
+    [ "$e" = IMAJ_YOK ] && continue
+    [ -z "$e" ] && [ "$YENIDEN_INITRD" = 0 ] && continue
+    if [ "${bos:-0}" -lt 100 ]; then hata "/boot'ta bos yer ${bos:-?} MB (<100): $k icin initramfs olusturulmadi, eski kernel temizle"; continue; fi
+    img=$(initrd_yolu "$k")
+    yap "initramfs yeniden olusturuluyor: $k"
+    if [ "$AILE" = deb ]; then
+      update-initramfs -u -k "$k" >>"$R" 2>&1 || hata "update-initramfs basarisiz: $k (ayrinti raporda)"
+    else
+      dracut -f "$img" "$k" >>"$R" 2>&1 || hata "dracut basarisiz: $k (ayrinti raporda; eski imaj yerinde)"
+    fi
+    bos=$(df -Pm /boot 2>/dev/null | awk 'NR==2 {print $4}')
+  done
+}
+
+# ---------- ag ----------
+# fiziksel ethernet arayuzleri: "ad mac surucu"
+nic_liste(){
+  local d n mac drv
+  for d in /sys/class/net/*; do
+    n=${d##*/}
+    [ -e "$d/device" ] || continue
+    [ "$(cat "$d/type" 2>/dev/null)" = 1 ] || continue
+    mac=$(cat "$d/address")
+    [ -r "$d/bonding_slave/perm_hwaddr" ] && mac=$(cat "$d/bonding_slave/perm_hwaddr")
+    drv=$(basename "$(readlink -f "$d/device/driver" 2>/dev/null)" 2>/dev/null)
+    echo "$n $mac ${drv:-?}"
+  done
+}
+link_dosya(){ echo "$LINKDIR/10-esx-gocu-$1.link"; }
+
+duzelt_link(){
+  local n mac drv f liste
+  liste=$(nic_liste)
+  while read -r n mac drv; do
+    [ -n "$n" ] || continue
+    case $n in eth[0-9]*) continue ;; esac
+    f=$(link_dosya "$n")
+    grep -qis "^MACAddress=$mac\$" "$f" && continue
+    mkdir -p "$LINKDIR"
+    printf '%s\n' \
+      "# esx-gocu-hazirlik $ZAMAN: ESXi->Proxmox gocunde arayuz adi degismesin." \
+      "# Surucu $drv -> virtio_net olunca ad PCI yuvasindan yeniden verilirdi (or. ens18)." \
+      "# Path=*pci-*: ayni MAC'i tasiyan VLAN/bond gibi sanal arayuzler eslesmesin." \
+      "[Match]" "MACAddress=$mac" "Path=*pci-*" "" "[Link]" "Name=$n" > "$f"
+    yap "$f yazildi ($n = $mac)"
+  done <<< "$liste"
+}
+
+kontrol_link(){
+  local n mac drv f liste
+  liste=$(nic_liste)
+  [ -n "$liste" ] || { eksik "fiziksel ag arayuzu bulunamadi"; return; }
+  while read -r n mac drv; do
+    [ -n "$n" ] || continue
+    case $n in
+      eth[0-9]*) uyari "$n ($mac, $drv): cekirdek adi (net.ifnames=0). Tek NIC'te Proxmox'ta da $n olur; birden cok NIC'te sira degisebilir"; continue ;;
+    esac
+    f=$(link_dosya "$n")
+    if grep -qis "^MACAddress=$mac\$" "$f"; then
+      if udevadm test-builtin net_setup_link "/sys/class/net/$n" </dev/null 2>&1 | grep -q "10-esx-gocu-$n\.link"; then
+        tamam "$n ($mac, $drv): ad MAC'e sabit, udev bu dosyayi seciyor ($f)"
+      else
+        uyari "$n ($mac): $f var ama udev bu dosyayi secmiyor; daha oncelikli bir .link olabilir: ls /etc/systemd/network /run/systemd/network /usr/lib/systemd/network"
+      fi
+    else
+      eksik "$n ($mac, $drv): arayuz adi MAC'e sabit degil (Proxmox'ta ad degisir, or. $n -> ens18)"
+    fi
+  done <<< "$liste"
+}
+
+nm_aktif(){ command -v nmcli >/dev/null 2>&1 && systemctl is-active -q NetworkManager 2>/dev/null; }
+nm_deger(){ # $1 uuid, $2 alan -> deger ("--" bos sayilir)
+  local v
+  v=$(nmcli -t -f "$2" con show "$1" 2>/dev/null | head -1 | cut -d: -f2- | sed 's/\\//g')
+  [ "$v" = "--" ] && v=""
+  printf '%s' "$v"
+}
+nm_baglantilar(){ nmcli -t -f UUID,DEVICE,TYPE con show --active 2>/dev/null | awk -F: '$3 == "802-3-ethernet" {print $1, $2}'; }
+nic_mac(){ local d=/sys/class/net/$1; if [ -r "$d/bonding_slave/perm_hwaddr" ]; then cat "$d/bonding_slave/perm_hwaddr"; else cat "$d/address" 2>/dev/null; fi; }
+
+kontrol_nm(){
+  if ! nm_aktif; then bilgi "NetworkManager calismiyor; ag ayari arayuz adina bagli, .link adi korur"; return; fi
+  local uuid dev dm mac im ad liste
+  liste=$(nm_baglantilar)
+  [ -n "$liste" ] || { bilgi "aktif NetworkManager ethernet baglantisi yok"; return; }
+  while read -r uuid dev; do
+    dm=$(nic_mac "$dev"); ad=$(nm_deger "$uuid" connection.id)
+    mac=$(nm_deger "$uuid" 802-3-ethernet.mac-address | tr 'A-F' 'a-f')
+    im=$(nm_deger "$uuid" connection.interface-name)
+    if [ "$mac" = "$dm" ] && [ -z "$im" ]; then
+      tamam "NM baglantisi '$ad' ($dev): MAC'e bagli ($dm)"
+    else
+      eksik "NM baglantisi '$ad' ($dev): arayuz adina bagli (interface-name='$im', mac='$mac')"
+    fi
+  done <<< "$liste"
+}
+
+duzelt_nm(){
+  nm_aktif || return
+  local uuid dev dm mac im liste
+  liste=$(nm_baglantilar)
+  while read -r uuid dev; do
+    [ -n "$uuid" ] || continue
+    dm=$(nic_mac "$dev")
+    mac=$(nm_deger "$uuid" 802-3-ethernet.mac-address | tr 'A-F' 'a-f')
+    im=$(nm_deger "$uuid" connection.interface-name)
+    [ "$mac" = "$dm" ] && [ -z "$im" ] && continue
+    yedekle /etc/NetworkManager/system-connections /etc/sysconfig/network-scripts
+    if nmcli con mod "$uuid" 802-3-ethernet.mac-address "$dm" connection.interface-name "" </dev/null >>"$R" 2>&1; then
+      yap "NM baglantisi '$(nm_deger "$uuid" connection.id)' MAC'e baglandi ($dm); etkin baglantiya dokunulmadi, sonraki acilista gecerli"
+    else
+      hata "nmcli con mod basarisiz: $uuid"
+    fi
+  done <<< "$liste"
+}
+
+# ---------- swap ----------
+swap_discardsiz(){ awk '$0 !~ /^[[:space:]]*#/ && NF >= 3 && $3 == "swap" && (NF < 4 || $4 !~ /(^|,)discard(=|,|$)/)' "$FSTAB"; }
+kontrol_swap(){
+  if [ -z "$(awk '$0 !~ /^[[:space:]]*#/ && $3 == "swap"' "$FSTAB")" ]; then bilgi "fstab'da swap yok"; return; fi
+  local s; s=$(swap_discardsiz)
+  if [ -z "$s" ]; then tamam "fstab swap satirlarinda discard var"
+  else eksik "fstab swap satirinda discard yok: $(echo "$s" | tr -s ' \t' ' ' | paste -sd ';' -)"; fi
+}
+duzelt_swap(){
+  [ -n "$(swap_discardsiz)" ] || return
+  local tmp a b
+  yedekle "$FSTAB"
+  tmp=$(mktemp) || { hata "mktemp"; return; }
+  awk 'BEGIN {OFS = "\t"}
+       $0 !~ /^[[:space:]]*#/ && NF >= 3 && $3 == "swap" && (NF < 4 || $4 !~ /(^|,)discard(=|,|$)/) {
+         if (NF < 4) $4 = "defaults,discard"; else $4 = $4 ",discard"
+       }
+       {print}' "$FSTAB" > "$tmp"
+  a=$(wc -l < "$FSTAB"); b=$(wc -l < "$tmp")
+  if [ "$a" = "$b" ] && [ -s "$tmp" ]; then
+    cat "$tmp" > "$FSTAB" && yap "$FSTAB: swap satir(lar)ina discard eklendi"
+  else
+    hata "fstab donusumu tutarsiz ($a/$b satir); dokunulmadi"
+  fi
+  rm -f "$tmp"
+}
+
+# ---------- qemu-guest-agent ----------
+qga_var(){ command -v qemu-ga >/dev/null 2>&1 || [ -x /usr/bin/qemu-ga ] || [ -x /usr/sbin/qemu-ga ]; }
+# Acilisi/agi etkilemez; EOL dagitimlarda (CentOS 7/8) depo olmadigi icin kurulamayabilir -> UYARI
+kontrol_qga(){ if qga_var; then tamam "qemu-guest-agent kurulu"; else uyari "qemu-guest-agent kurulu degil (acilisi etkilemez; Proxmox'tan duzgun kapatma ve fstrim icin gerekli)"; fi; }
+duzelt_qga(){
+  qga_var && return
+  yap "qemu-guest-agent kuruluyor"
+  case $AILE in
+    el) if command -v dnf >/dev/null 2>&1; then dnf -y install qemu-guest-agent; else yum -y install qemu-guest-agent; fi ;;
+    # NEEDRESTART_*: Ubuntu 22.04+ needrestart, apt sonrasi eski kutuphane kullanan servisleri
+    # (or. containerd) kendiliginden yeniden baslatiyordu (2026-11-30 gorildu). Yalniz listelesin.
+    deb) export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
+         apt-get install -y qemu-guest-agent || { apt-get update && apt-get install -y qemu-guest-agent; } ;;
+    suse) zypper -n in qemu-guest-agent ;;
+  esac </dev/null >>"$R" 2>&1 || hata "qemu-guest-agent kurulamadi (depo erisimi?); ayrinti raporda"
+}
+
+# ---------- LVM ----------
+lvm_devfile_kullaniliyor(){
+  [ -s "$LVMDEV" ] || return 1
+  local u; u=$(lvmconfig --type full devices/use_devicesfile 2>/dev/null | cut -d= -f2)
+  [ "${u:-0}" = 1 ]
+}
+kontrol_lvm(){
+  command -v lvm >/dev/null 2>&1 || return
+  local p f
+  p=$(pvs --noheadings -o pv_name,vg_name 2>/dev/null | xargs)
+  [ -n "$p" ] || return
+  bilgi "LVM: $p"
+  if lvm_devfile_kullaniliyor; then
+    eksik "LVM devices file etkin ($LVMDEV): Proxmox'ta disk kimligi degisir, LVM diski gormez, sistem acilmaz"
+  elif [ -e "$LVMDEV.esx-gocu-yedek" ]; then
+    tamam "LVM devices file kenarda. Proxmox'ta acildiktan sonra: vgimportdevices -a && initramfs yenile"
+  fi
+  f=$(lvmconfig devices/filter devices/global_filter 2>/dev/null | xargs)
+  [ -n "$f" ] && uyari "lvm.conf filtresi var; by-id/by-path ya da VMware'e ozel ad iceriyorsa Proxmox'ta PV gorulmez: $f"
+}
+duzelt_lvm(){
+  command -v lvm >/dev/null 2>&1 || return
+  lvm_devfile_kullaniliyor || return
+  yedekle "$LVMDEV"
+  if mv "$LVMDEV" "$LVMDEV.esx-gocu-yedek"; then
+    yap "$LVMDEV -> $LVMDEV.esx-gocu-yedek (LVM artik tum diskleri tarar); initramfs'ler yenilenecek"
+    YENIDEN_INITRD=1
+  else
+    hata "$LVMDEV tasinamadi"
+  fi
+}
+
+# ---------- cloud-init ----------
+ci_etkin(){
+  command -v cloud-init >/dev/null 2>&1 || return 1
+  [ -e /etc/cloud/cloud-init.disabled ] && return 1
+  grep -qw 'cloud-init=disabled' /proc/cmdline && return 1
+  return 0
+}
+kontrol_ci(){
+  if ci_etkin; then eksik "cloud-init etkin: Proxmox'ta yeni makine sanip agi/SSH anahtarlarini sifirlayabilir"
+  elif command -v cloud-init >/dev/null 2>&1; then tamam "cloud-init kurulu ama kapali"; fi
+}
+duzelt_ci(){
+  ci_etkin || return
+  touch /etc/cloud/cloud-init.disabled && yap "/etc/cloud/cloud-init.disabled olusturuldu (geri almak: dosyayi sil)"
+}
+
+# ---------- yalniz rapor ----------
+kontrol_kernel(){
+  local v="" tah=""
+  if command -v grubby >/dev/null 2>&1; then
+    v=$(grubby --default-kernel 2>/dev/null); v=${v##*/vmlinuz-}
+  else
+    v=$(kerneller | sort -V | tail -1); tah=" (tahmin: en yeni kernel)"
+  fi
+  if [ -z "$v" ]; then uyari "varsayilan kernel belirlenemedi"
+  elif [ "$v" = "$(uname -r)" ]; then tamam "calisan kernel varsayilan kernel: $v$tah"
+  else uyari "varsayilan kernel $v$tah, calisan $(uname -r): Proxmox'ta $v acilir ve bu VM'de hic denenmemis olabilir -> tasimadan once VMware'de reboot"
+  fi
+}
+kontrol_efi(){
+  if [ -d /sys/firmware/efi ]; then
+    local fb; fb=$(find /boot/efi/EFI -maxdepth 2 -ipath '*/boot/bootx64.efi' 2>/dev/null | head -1)
+    if [ -n "$fb" ]; then tamam "UEFI: yedek onyukleyici var ($fb) -> Proxmox VM'i OVMF ile"
+    else eksik "UEFI ama EFI/BOOT/BOOTX64.EFI yok: Proxmox'ta NVRAM kaydi olmadigindan acilmaz (EL: dnf reinstall shim-x64; Debian: grub-install --force-extra-removable)"
+    fi
+    command -v mokutil >/dev/null 2>&1 && bilgi "Secure Boot: $(mokutil --sb-state 2>&1 | head -1)"
+  else
+    bilgi "firmware BIOS -> Proxmox VM'i SeaBIOS"
+  fi
+}
+kontrol_diskyol(){
+  local byid c sd
+  byid=$(awk '$0 !~ /^[[:space:]]*#/ && $1 ~ /^\/dev\/disk\/by-(id|path)\// {print $1, $2}' "$FSTAB" | paste -sd ';' -)
+  c=$(grep -oE 'root=/dev/disk/by-(id|path)/[^ ]+' /proc/cmdline)
+  sd=$(awk '$0 !~ /^[[:space:]]*#/ && $1 ~ /^\/dev\/[sh]d[a-z]/ {print $1, $2}' "$FSTAB" | paste -sd ';' -)
+  [ -n "$byid" ] && eksik "fstab diske ozel yolla bagliyor (Proxmox'ta degisir): $byid -> UUID= ya da LABEL= kullan"
+  [ -n "$c" ] && eksik "kernel satirinda $c (Proxmox'ta degisir) -> root=UUID=..."
+  [ -n "$sd" ] && uyari "fstab cihaz adiyla: $sd (virtio-scsi'de sdX korunur; cok diskte sira degisebilir, UUID'ye cevirmek iyi olur)"
+  [ -z "$byid$c$sd" ] && tamam "fstab UUID/LABEL/LVM ile, diske ozel yol yok"
+}
+
+bilgi_blok(){
+  say "--- Proxmox icin bilgiler ---"
+  say "    vCPU $(nproc) | RAM $(awk '/^MemTotal/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo) | firmware $([ -d /sys/firmware/efi ] && echo UEFI || echo BIOS)"
+  say "    disk denetleyici: $(lsmod | awk '$1 ~ /^(vmw_pvscsi|mptspi|mptsas|mpt3sas|ahci|ata_piix|virtio_scsi)$/ {print $1}' | paste -sd ' ' -)"
+  say "    NIC (ad mac surucu):"; nic_liste | sed 's/^/      /' | tee -a "$R"
+  ip -4 -o addr show scope global 2>/dev/null | awk '{print "    IP " $2 " " $4}' | tee -a "$R"
+  cikti ip route show default
+  cikti lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,DISC-GRAN
+  cikti df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay
+  cikti cat /proc/swaps
+  if rpm -q open-vm-tools >/dev/null 2>&1 || dpkg -s open-vm-tools >/dev/null 2>&1; then
+    bilgi "open-vm-tools kurulu: KVM'de calismaz, zarari yok; Proxmox'a gectikten sonra kaldirilabilir"
+  fi
+}
+
+# ---------- trim ----------
+trim_yap(){
+  say "--- trim (Storage vMotion oncesi) ---"
+  local n dev typ size used prio avail
+  n=$(lsblk -dnbo DISC-GRAN,TYPE 2>/dev/null | awk '$2 == "disk" && $1 > 0' | wc -l)
+  if [ "$n" -eq 0 ]; then
+    uyari "VMware disk(ler)e UNMAP gecirmiyor (DISC-GRAN 0): trim etkisiz, Storage vMotion VMFS'te ayrilmis tum bloklari kopyalar"
+    return
+  fi
+  yap "fstrim -av"; cikti fstrim -av
+  if [ -n "$(swap_discardsiz)" ]; then uyari "fstab swap satirinda discard yok, swap bosaltilmadi (once --uygula)"; return; fi
+  while read -r dev typ size used prio; do
+    [ -n "$dev" ] || continue
+    case $dev in /dev/zram*) continue ;; esac
+    avail=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
+    if [ "$used" -gt 0 ] && [ $((used * 2)) -ge "${avail:-0}" ]; then
+      uyari "swap $dev: $used kB kullanimda, bos bellek ${avail:-?} kB; swapoff riskli, atlandi"; continue
+    fi
+    yap "swapoff $dev && swapon -a (fstab'daki discard ile tum swap alani bosaltilir)"
+    swapoff "$dev" >>"$R" 2>&1 || { hata "swapoff basarisiz: $dev"; continue; }
+    swapon -a >>"$R" 2>&1
+    if ! grep -q "^$dev " /proc/swaps; then
+      swapon "$dev" >>"$R" 2>&1
+      if grep -q "^$dev " /proc/swaps; then hata "swap $dev fstab'dan acilmadi, discard'siz yeniden acildi"
+      else hata "swap $dev ACILAMADI: hemen 'swapon -a' ile kontrol et"; fi
+    fi
+  done < <(tail -n +2 /proc/swaps)
+}
+
+# kaynak olarak yuklenirse (sinama) burada dur
+[ "${ESX_GOCU_KAYNAK:-0}" = 1 ] && return 0 2>/dev/null
+
+# ---------- ana akis ----------
+[ "$(id -u)" = 0 ] || { echo "root olarak calistir"; exit 2; }
+: > "$R"
+say "=== esx-gocu-hazirlik | $(date '+%F %T') | $(hostname) | $PRETTY_NAME | kernel $(uname -r) | mod: $([ "$UYGULA" = 1 ] && echo uygula || echo kontrol)$([ "$TRIM" = 1 ] && echo ' +trim') ==="
+if [ -z "$AILE" ]; then eksik "desteklenmeyen dagitim (ID=$ID ID_LIKE=$ID_LIKE): elle hazirla"; exit 2; fi
+if [ ! -d /run/systemd/system ]; then eksik "systemd yok (EL6 gibi eski sistem): bu betik desteklemiyor, elle hazirla"; exit 2; fi
+
+if [ "$UYGULA" = 1 ]; then
+  say "--- duzeltmeler ---"
+  duzelt_ci
+  duzelt_lvm
+  duzelt_link
+  duzelt_nm
+  duzelt_swap
+  duzelt_qga
+  duzelt_initrd
+fi
+
+say "--- kontroller ---"
+kontrol_initrd
+kontrol_link
+kontrol_nm
+kontrol_swap
+kontrol_qga
+kontrol_lvm
+kontrol_ci
+kontrol_kernel
+kontrol_efi
+kontrol_diskyol
+[ "$TRIM" = 1 ] && trim_yap
+bilgi_blok
+
+if [ "$EKSIK" -eq 0 ]; then say "=== SONUC: HAZIR ($UYARI uyari) | rapor: $R ==="
+else say "=== SONUC: HAZIR DEGIL: $EKSIK eksik, $UYARI uyari | rapor: $R ==="
+  [ "$UYGULA" = 0 ] && say "Duzeltmek icin: bash $0 --uygula"
+fi
+[ -d "$YEDEK" ] && say "Yedekler: $YEDEK"
+[ "$EKSIK" -eq 0 ]
+exit $?
