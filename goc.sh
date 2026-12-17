@@ -21,6 +21,7 @@
 #  2. Ag arayuzunun adini MAC'e sabitler (/etc/systemd/network/10-esx-gocu-<ad>.link). Sebep: surucu
 #     vmxnet3/e1000 -> virtio_net olunca ad degisir (ens192 -> ens18); IP ayari, firewalld bolgesi,
 #     iptables "-i ens192" kurallari eski ada bagli. NetworkManager varsa baglantiyi ayrica MAC'e baglar.
+#     .link initramfs'te yoksa initramfs'i yeniden olusturur (yoksa ad initramfs'te ens18 olur; VM 147).
 #  3. qemu-guest-agent kurar (Proxmox'ta duzgun kapatma, fstrim, IP gorunumu).
 #  4. fstab'daki swap satirlarina discard ekler (swap alani thin diskte yer tutmasin).
 #  5. LVM devices file (/etc/lvm/devices/system.devices) varsa kenara alir. Sebep: dosya diski VMware
@@ -28,7 +29,8 @@
 #  6. cloud-init etkinse kapatir. Sebep: Proxmox'ta "yeni makine" sanip agi DHCP'ye, SSH anahtarlarini
 #     sifirlayabilir.
 # Yalniz raporlar: calisan kernel varsayilan kernel degilse (once VMware'de reboot), EFI yedek
-# onyukleyicisi, fstab/cmdline'da diske ozel yollar, LVM filtreleri, disklerin UNMAP destegi.
+# onyukleyicisi, fstab/cmdline'da diske ozel yollar, LVM filtreleri, disklerin UNMAP destegi,
+# fstab swap / resume= / rd.lvm.lv aygiti diskte yoksa (EKSIK; elle duzeltilir, komutlar mesajda).
 
 set -u
 export LC_ALL=C
@@ -39,13 +41,16 @@ for a in "$@"; do
   case $a in
     --uygula) UYGULA=1 ;;
     --trim) TRIM=1 ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "bilinmeyen secenek: $a (gecerli: --uygula --trim)"; exit 2 ;;
   esac
 done
 
 R=${RAPOR:-/root/esx-gocu-hazirlik-rapor.txt}
 FSTAB=${FSTAB:-/etc/fstab}
+KCMD=${KCMD:-/proc/cmdline}
+GRUBDEF=${GRUBDEF:-/etc/default/grub}
+IRT_RESUME=${IRT_RESUME:-/etc/initramfs-tools/conf.d/resume}
 ZAMAN=$(date +%Y%m%d-%H%M%S)
 YEDEK=/root/esx-gocu-hazirlik-yedek-$ZAMAN
 MODS="virtio_pci virtio_scsi virtio_blk virtio_net"
@@ -124,19 +129,39 @@ initrd_eksik(){
   done
   echo "${eks# }"
 }
+# $1 kernel -> initramfs'te olmasi gereken ama olmayan 10-esx-gocu-*.link dosyalari (bos = tamam)
+# Sebep (VM 147, 2026-12-17, Ubuntu 18.04 MODULES=most): virtio_net initramfs'te yuklenir, udev orada
+# .link'i bulamaz ve adi ens18 yapar; ad bir kez verilince (name_assign_type 4) kok diskteki udev
+# .link'i artik uygulamaz -> IP ayari ens192'de kalir, ag gelmez. initramfs'e .link ancak yeniden
+# olusturulunca girer (initramfs-tools udev hook'u ve dracut /etc/systemd/network/*.link'i kopyalar).
+initrd_link_eksik(){
+  local k=$1 img liste f eks=""
+  ls "$LINKDIR"/10-esx-gocu-*.link >/dev/null 2>&1 || return 0
+  img=$(initrd_yolu "$k")
+  [ -s "$img" ] || return 0
+  liste=$(initrd_liste "$img")
+  # udev initramfs'te ad vermiyorsa ya da virtio_net orada yuklenmiyorsa ad kok diskte verilir: sorun yok
+  printf '%s\n' "$liste" | grep -q '80-net-setup-link\.rules' || return 0
+  gomulu "$k" virtio_net || printf '%s\n' "$liste" | grep -q '/virtio_net\.ko' || return 0
+  for f in "$LINKDIR"/10-esx-gocu-*.link; do
+    printf '%s\n' "$liste" | grep -qF "/${f##*/}" || eks="$eks ${f##*/}"
+  done
+  echo "${eks# }"
+}
 
 kontrol_initrd(){
-  local k e t=0 n=0
+  local k e l t=0 n=0
   for k in $(kerneller); do
     t=$((t + 1))
     e=$(initrd_eksik "$k")
-    if [ -z "$e" ]; then n=$((n + 1))
-    elif [ "$e" = IMAJ_YOK ]; then uyari "kernel $k: initramfs imaji yok ($(initrd_yolu "$k")); bu kernel'le acilis denenmemeli"
-    else eksik "kernel $k: initramfs'te eksik surucu: $e"
-    fi
+    if [ "$e" = IMAJ_YOK ]; then uyari "kernel $k: initramfs imaji yok ($(initrd_yolu "$k")); bu kernel'le acilis denenmemeli"; continue; fi
+    l=$(initrd_link_eksik "$k")
+    [ -n "$e" ] && eksik "kernel $k: initramfs'te eksik surucu: $e"
+    [ -n "$l" ] && eksik "kernel $k: initramfs'te ad sabitleme dosyasi yok: $l (virtio_net initramfs'te yuklenip adi ens18 yapar, diskteki .link sonra uygulanmaz -> Proxmox'ta ag gelmez; --uygula initramfs'i yeniler)"
+    [ -z "$e$l" ] && n=$((n + 1))
   done
   if [ "$t" -eq 0 ]; then eksik "kurulu kernel bulunamadi (/lib/modules/* + /boot/vmlinuz-*)"
-  elif [ "$n" -eq "$t" ]; then tamam "initramfs'te virtio suruculeri: $n/$t kernel"
+  elif [ "$n" -eq "$t" ]; then tamam "initramfs'te virtio suruculeri ve varsa .link dosyalari: $n/$t kernel"
   fi
 }
 
@@ -165,7 +190,7 @@ duzelt_initrd(){
   for k in $(kerneller); do
     e=$(initrd_eksik "$k")
     [ "$e" = IMAJ_YOK ] && continue
-    [ -z "$e" ] && [ "$YENIDEN_INITRD" = 0 ] && continue
+    [ -z "$e" ] && [ -z "$(initrd_link_eksik "$k")" ] && [ "$YENIDEN_INITRD" = 0 ] && continue
     if [ "${bos:-0}" -lt 100 ]; then hata "/boot'ta bos yer ${bos:-?} MB (<100): $k icin initramfs olusturulmadi, eski kernel temizle"; continue; fi
     img=$(initrd_yolu "$k")
     yap "initramfs yeniden olusturuluyor: $k"
@@ -305,6 +330,75 @@ duzelt_swap(){
     hata "fstab donusumu tutarsiz ($a/$b satir); dokunulmadi"
   fi
   rm -f "$tmp"
+}
+
+# ---------- swap / resume aygiti diskte var mi ----------
+# 2026-12-17 VM 146: fstab'da UUID=6d925fd8 swap satiri ve grub'da resume=UUID=6d925fd8 kalmis, bolum silinmisti
+# (ESXi'de /proc/swaps bos). VM uzun suredir reboot edilmedigi icin fark edilmemis; Proxmox'taki ilk acilista
+# systemd aygiti 90 sn bekledi (swap.target -> sysinit.target -> butun servisler), sonra yeni oturum/timer'larda
+# yine 90'ar sn. Betik eskiden bu olu satira discard ekleyip TAMAM diyordu. Duzeltme elle (swap'i geri mi
+# acmali, kaldirmali mi karari makineye ozel): mesajlarda komutlar var.
+aygit_yolu(){ # fstab/cmdline aygit tanimi -> systemd'nin bekledigi /dev yolu (bos = cozumlenemedi)
+  local s=${1//\"/}
+  case $s in
+    UUID=*) echo "/dev/disk/by-uuid/${s#UUID=}" ;;
+    LABEL=*) echo "/dev/disk/by-label/${s#LABEL=}" ;;
+    PARTUUID=*) echo "/dev/disk/by-partuuid/${s#PARTUUID=}" ;;
+    PARTLABEL=*) echo "/dev/disk/by-partlabel/${s#PARTLABEL=}" ;;
+    /*) echo "$s" ;;
+  esac
+}
+aygit_var(){
+  local s=${1//\"/} y
+  y=$(aygit_yolu "$s")
+  [ -n "$y" ] && [ -e "$y" ] && return 0
+  # udev adlari kacisli olabilir (LABEL'da bosluk -> \x20): blkid'e onbelleksiz sor (fstab'da \040)
+  case $s in
+    *=*) [ -n "$(blkid -c /dev/null -t "$(printf '%b' "$s")" -o device 2>/dev/null | head -1)" ] && return 0 ;;
+  esac
+  return 1
+}
+# acilista gecerli olacak cekirdek satiri parcalari: calisan + varsayilan girdi + /etc/default/grub
+kcmd_parcalari(){
+  tr ' ' '\n' < "$KCMD"
+  if command -v grubby >/dev/null 2>&1; then grubby --info=DEFAULT 2>/dev/null | sed -n 's/^args=//p' | tr -d '"' | tr ' ' '\n'; fi
+  [ -r "$GRUBDEF" ] && grep -E '^GRUB_CMDLINE_LINUX(_DEFAULT)?=' "$GRUBDEF" | cut -d= -f2- | tr -d "\"'" | tr ' ' '\n'
+  return 0
+}
+kontrol_swapaygit(){
+  local s m t o r n=0 duz e0=$EKSIK u0=$UYARI
+  while read -r s m t o; do
+    [ -n "$s" ] || continue
+    n=$((n + 1))
+    aygit_var "$s" && continue
+    case ",$o," in
+      *,nofail,*) uyari "fstab swap $s: aygit diskte yok (nofail var, acilisi bekletmez); satiri # ile kapatmak iyi olur" ;;
+      *) eksik "fstab swap $s: aygit diskte YOK -> systemd her acilista 90 sn bekler (sonra yeni oturum/timer'larda da). Swap kullanilmiyorsa $FSTAB'da bu satiri # ile kapat + systemctl daemon-reload (bolum gercekten silindiyse; gerekirse ayni UUID ile: mkswap -U <uuid> <bolum>)" ;;
+    esac
+  done < <(awk '$0 !~ /^[[:space:]]*#/ && NF >= 3 && $3 == "swap" {print $1, $2, $3, $4}' "$FSTAB")
+  if command -v grubby >/dev/null 2>&1; then
+    duz="grubby --update-kernel=ALL --remove-args=\"resume=%s\" + $GRUBDEF'dan sil"
+  else
+    duz="$GRUBDEF'dan sil + update-grub (Debian/Ubuntu: $IRT_RESUME'da RESUME=none + update-initramfs -u -k all)"
+  fi
+  for r in $({ kcmd_parcalari | sed -n 's/^resume=//p'; [ -r "$IRT_RESUME" ] && sed -n 's/^RESUME=//p' "$IRT_RESUME" | tr -d "\"'"; } | sort -u); do
+    case $r in none|auto) continue ;; esac
+    n=$((n + 1))
+    aygit_var "$r" && continue
+    # shellcheck disable=SC2059
+    eksik "resume=$r: aygit diskte YOK -> acilista bekleme (initramfs) olabilir. Duzeltme: $(printf "$duz" "$r")"
+  done
+  if command -v lvs >/dev/null 2>&1; then
+    for r in $(kcmd_parcalari | sed -n 's/^rd\.lvm\.lv=//p' | sort -u); do
+      n=$((n + 1))
+      lvs "$r" >/dev/null 2>&1 && continue
+      eksik "rd.lvm.lv=$r: LV yok -> initramfs bu LV'yi bekler. Cekirdek satirindan cikar ($(command -v grubby >/dev/null 2>&1 && echo "grubby --update-kernel=ALL --remove-args=rd.lvm.lv=$r + $GRUBDEF'dan sil" || echo "$GRUBDEF'dan sil + update-grub"))"
+    done
+  fi
+  if [ "$n" -gt 0 ] && [ "$EKSIK" = "$e0" ] && [ "$UYARI" = "$u0" ]; then
+    tamam "swap/resume/rd.lvm.lv aygitlari diskte var ($n tanim)"
+  fi
+  return 0
 }
 
 # ---------- qemu-guest-agent ----------
@@ -508,6 +602,7 @@ kontrol_initrd
 kontrol_link
 kontrol_nm
 kontrol_swap
+kontrol_swapaygit
 kontrol_qga
 kontrol_lvm
 kontrol_ci
