@@ -1,4 +1,35 @@
 #!/bin/bash
+# esx-gocu-hazirlik.sh - ESXi -> Proxmox gocu oncesi Linux guest hazirligi
+# VMware'de, VM calisirken calistirilir; kesinti yaratmaz.
+#
+# Kullanim (root):
+#   bash esx-gocu-hazirlik.sh               yalniz kontrol: hicbir seyi degistirmez, rapor yazar
+#   bash esx-gocu-hazirlik.sh --uygula      eksikleri duzeltir (once yedek alir), sonra yeniden kontrol eder
+#   bash esx-gocu-hazirlik.sh --trim        Storage vMotion'dan HEMEN once: fstrim + swap alani discard
+#                                           (yalniz VMware diske UNMAP geciriyorsa etkili)
+#   --uygula ve --trim birlikte verilebilir.
+# Rapor : /root/esx-gocu-hazirlik-rapor.txt  (bu dosyayi gonder)
+# Yedek : /root/esx-gocu-hazirlik-yedek-<zaman>/  (degisen her dosyanin ozgun hali, ayni yol altinda)
+# Cikis : 0 hazir | 1 eksik var | 2 desteklenmeyen sistem
+# Destek: systemd'li RHEL ailesi 7-10 (Alma, Rocky, CentOS, RHEL, Oracle, CloudLinux), Debian 8+ / Ubuntu 16.04+, SUSE.
+#         Desteklenmez (cikis 2, elle hazirla): CentOS/CloudLinux 6, Ubuntu 14.04, Debian 7 (systemd yok).
+# Uyum : bash 4.2 (EL7) ile uyumlu yazildi; [[ ]], mapfile, declare -n kullanilmadi.
+#
+# --uygula ne yapar:
+#  1. virtio suruculerini (virtio_pci virtio_scsi virtio_blk virtio_net) kurulu TUM kernel'lerin initramfs'ine
+#     ekler. Sebep: dracut hostonly initramfs'te yalniz VMware surucusu var -> Proxmox'ta kok disk bulunamaz.
+#  2. Ag arayuzunun adini MAC'e sabitler (/etc/systemd/network/10-esx-gocu-<ad>.link). Sebep: surucu
+#     vmxnet3/e1000 -> virtio_net olunca ad degisir (ens192 -> ens18); IP ayari, firewalld bolgesi,
+#     iptables "-i ens192" kurallari eski ada bagli. NetworkManager varsa baglantiyi ayrica MAC'e baglar.
+#  3. qemu-guest-agent kurar (Proxmox'ta duzgun kapatma, fstrim, IP gorunumu).
+#  4. fstab'daki swap satirlarina discard ekler (swap alani thin diskte yer tutmasin).
+#  5. LVM devices file (/etc/lvm/devices/system.devices) varsa kenara alir. Sebep: dosya diski VMware
+#     kimligiyle tanir; Proxmox'ta kimlik degisir, LVM diski gormez, sistem acilmaz.
+#  6. cloud-init etkinse kapatir. Sebep: Proxmox'ta "yeni makine" sanip agi DHCP'ye, SSH anahtarlarini
+#     sifirlayabilir.
+# Yalniz raporlar: calisan kernel varsayilan kernel degilse (once VMware'de reboot), EFI yedek
+# onyukleyicisi, fstab/cmdline'da diske ozel yollar, LVM filtreleri, disklerin UNMAP destegi.
+
 set -u
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -280,6 +311,31 @@ duzelt_swap(){
 qga_var(){ command -v qemu-ga >/dev/null 2>&1 || [ -x /usr/bin/qemu-ga ] || [ -x /usr/sbin/qemu-ga ]; }
 # Acilisi/agi etkilemez; EOL dagitimlarda (CentOS 7/8) depo olmadigi icin kurulamayabilir -> UYARI
 kontrol_qga(){ if qga_var; then tamam "qemu-guest-agent kurulu"; else uyari "qemu-guest-agent kurulu degil (acilisi etkilemez; Proxmox'tan duzgun kapatma ve fstrim icin gerekli)"; fi; }
+# Destek suresi biten surumde (or. Debian 11, LTS 2026-08-31'de bitti) aynadaki guvenlik dizini donmus halde
+# kalir ama paket dosyalari archive'a tasinir -> apt 404 alir (2026-12-17 VM 139: bullseye-security dizini
+# qemu-guest-agent 5.2+dfsg-11+deb11u5 diyor, deb.debian.org'da 404, archive.debian.org'da var).
+# Inemeyen dosyalari arsiv aynasindan apt onbellegine indirir, sonra apt yine kurar. SHA256 imzali dizinden
+# (apt-cache show, Filename ile eslesen kayit) alinir, apt-helper indirirken dogrular; hash bulunamazsa indirmez.
+# --print-uris apt 2.x'te hash basmiyor (2026-12-17 sinandi), o yuzden apt-cache. sources.list'e dokunmaz.
+qga_arsivden(){
+  local u n s p v f h y b d="" iner=0
+  eval "$(apt-config shell d Dir::Cache::archives/d)"
+  [ -n "$d" ] && [ -x /usr/lib/apt/apt-helper ] || return 1
+  while read -r u n s; do
+    u=${u//\'/}; y=${u#*/pool/}; [ "$y" = "$u" ] && continue
+    p=${n%%_*}; v=${n#*_}; v=${v%_*}; v=${v//%3a/:}
+    f=$(printf '%b' "pool/${y//%/\\x}")
+    h=$(apt-cache show "$p=$v" 2>/dev/null | awk -v f="$f" '/^Filename: /{m=($2==f)} m&&/^SHA256: /{print $2; exit}')
+    [ -n "$h" ] || { echo "esx-gocu: $n icin SHA256 bulunamadi, atlandi"; continue; }
+    for b in http://archive.debian.org/debian-security http://archive.debian.org/debian http://old-releases.ubuntu.com/ubuntu; do
+      if /usr/lib/apt/apt-helper download-file "$b/pool/$y" "${d}partial/$n" "SHA256:$h" >/dev/null 2>&1; then
+        mv -f "${d}partial/$n" "$d$n"; echo "esx-gocu: arsivden indi: $b/pool/$y"; iner=1; break
+      fi
+    done
+  done < <(apt-get -qq --print-uris install -y qemu-guest-agent 2>/dev/null)
+  [ "$iner" = 1 ] || { echo "esx-gocu: arsiv aynalarinda da bulunamadi"; return 1; }
+  apt-get install -y qemu-guest-agent
+}
 duzelt_qga(){
   qga_var && return
   yap "qemu-guest-agent kuruluyor"
@@ -288,9 +344,15 @@ duzelt_qga(){
     # NEEDRESTART_*: Ubuntu 22.04+ needrestart, apt sonrasi eski kutuphane kullanan servisleri
     # (or. containerd) kendiliginden yeniden baslatiyordu (2026-11-30 gorildu). Yalniz listelesin.
     deb) export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
-         apt-get install -y qemu-guest-agent || { apt-get update && apt-get install -y qemu-guest-agent; } ;;
+         # apt-get update bir ek depo bozuksa (or. Release 404) hata koduyla cikar ama diger depolarin listesini
+         # yine yeniler -> kurulumu durdurmasin (2026-12-16 VM 139: MariaDB MaxScale buster deposu 404, "&&" yuzunden
+         # kurulum hic denenmemisti).
+         apt-get install -y qemu-guest-agent || { apt-get update || echo "esx-gocu: apt-get update hata verdi (bozuk depo?), yine de kuruluyor"; apt-get install -y qemu-guest-agent || qga_arsivden; } ;;
     suse) zypper -n in qemu-guest-agent ;;
-  esac </dev/null >>"$R" 2>&1 || hata "qemu-guest-agent kurulamadi (depo erisimi?); ayrinti raporda"
+  esac </dev/null >>"$R" 2>&1 || {
+    hata "qemu-guest-agent kurulamadi; son hata satirlari (tamami raporda):"
+    grep -E '^(E|Err):|Error|No package|Cannot find' "$R" | tail -4 | sed 's/^/       /'
+  }
 }
 
 # ---------- LVM ----------
