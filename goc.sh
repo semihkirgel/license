@@ -11,9 +11,10 @@
 # Rapor : /root/esx-gocu-hazirlik-rapor.txt  (bu dosyayi gonder)
 # Yedek : /root/esx-gocu-hazirlik-yedek-<zaman>/  (degisen her dosyanin ozgun hali, ayni yol altinda)
 # Cikis : 0 hazir | 1 eksik var | 2 desteklenmeyen sistem
-# Destek: systemd'li RHEL ailesi 7-10 (Alma, Rocky, CentOS, RHEL, Oracle, CloudLinux), Debian 8+ / Ubuntu 16.04+, SUSE.
-#         Desteklenmez (cikis 2, elle hazirla): CentOS/CloudLinux 6, Ubuntu 14.04, Debian 7 (systemd yok).
-# Uyum : bash 4.2 (EL7) ile uyumlu yazildi; [[ ]], mapfile, declare -n kullanilmadi.
+# Destek: systemd'li RHEL ailesi 7-10 (Alma, Rocky, CentOS, RHEL, Oracle, CloudLinux), Debian 8+ / Ubuntu 16.04+, SUSE;
+#         RHEL ailesi 6 (CentOS/CloudLinux/RHEL/Oracle/Scientific 6; systemd yok -> "EL6 kipi", asagida).
+#         Desteklenmez (cikis 2, elle hazirla): Ubuntu 14.04, Debian 7, EL5 ve oncesi (systemd/dracut yok).
+# Uyum : bash 4.1 (EL6) ile uyumlu yazildi; [[ ]], mapfile, declare -n kullanilmadi.
 #
 # --uygula ne yapar:
 #  1. virtio suruculerini (virtio_pci virtio_scsi virtio_blk virtio_net) kurulu TUM kernel'lerin initramfs'ine
@@ -31,6 +32,18 @@
 # Yalniz raporlar: calisan kernel varsayilan kernel degilse (once VMware'de reboot), EFI yedek
 # onyukleyicisi, fstab/cmdline'da diske ozel yollar, LVM filtreleri, disklerin UNMAP destegi,
 # fstab swap / resume= / rd.lvm.lv aygiti diskte yoksa (EKSIK; elle duzeltilir, komutlar mesajda).
+#
+# EL6 kipi (2026-12-18, 27079-33209 CentOS 6.8 gocunden; Proxmox'ta ilk acilista ag ve ajan calisti):
+#  - initramfs: yalniz virtio_pci virtio_scsi virtio_blk aranir. EL6 dracut genel (hostonly olmayan) initramfs
+#    yapar, bunlar zaten icindedir. virtio_net initramfs'te gerekmez: ad kok diskteki udev kuralindan verilir.
+#    virtio_scsi 2.6.32-279 (6.3) oncesi cekirdekte yok -> o kernel'le Proxmox'ta disk sata0.
+#  - ag: .link/NetworkManager yerine /etc/udev/rules.d/70-persistent-net.rules (MAC -> ethX, DRIVERS=="?*")
+#    ve ifcfg-ethX (HWADDR = MAC) denetlenir. MAC'in kurali yoksa --uygula kural satirini ekler.
+#  - qemu-guest-agent: EL6 depolari kapali; vault.centos.org'daki son EL6 paketi (0.12.1.2-2.506.el6_10.8,
+#    SHA256 sabit) indirilir (ya da /root'ta hazir duruyorsa o kullanilir), yum localinstall + chkconfig on.
+#    VMware'de baslatilmaz (virtio-serial kanali yok). Proxmox'ta guest-fstrim ve fsfreeze destekli (sinandi).
+#  - swap'a discard eklenmez (EL6 swapon'da sinanmadi); --trim, fstrim -a yerine ext4/xfs noktalarini tek tek.
+#  - cloud-init chkconfig ile kapatilir (EL6 cloud-init /etc/cloud/cloud-init.disabled'i tanimaz).
 
 set -u
 export LC_ALL=C
@@ -41,7 +54,7 @@ for a in "$@"; do
   case $a in
     --uygula) UYGULA=1 ;;
     --trim) TRIM=1 ;;
-    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     *) echo "bilinmeyen secenek: $a (gecerli: --uygula --trim)"; exit 2 ;;
   esac
 done
@@ -57,7 +70,13 @@ MODS="virtio_pci virtio_scsi virtio_blk virtio_net"
 DRACUT_CONF=/etc/dracut.conf.d/90-virtio.conf
 LINKDIR=/etc/systemd/network
 LVMDEV=/etc/lvm/devices/system.devices
-EKSIK=0; UYARI=0; YENIDEN_INITRD=0
+OS_RELEASE=${OS_RELEASE:-/etc/os-release}
+RH_RELEASE=${RH_RELEASE:-/etc/redhat-release}
+UDEV_NET=${UDEV_NET:-/etc/udev/rules.d/70-persistent-net.rules}
+IFCFG_DIR=${IFCFG_DIR:-/etc/sysconfig/network-scripts}
+QGA6_URL=https://vault.centos.org/6.10/updates/x86_64/Packages/qemu-guest-agent-0.12.1.2-2.506.el6_10.8.x86_64.rpm
+QGA6_SHA=a4fd9d13950bd622a0349d761f720561d2837a4d81bba234a59b735b27049627
+EKSIK=0; UYARI=0; YENIDEN_INITRD=0; EL6=0
 
 say()    { printf '%s\n' "$*" | tee -a "$R"; }
 tamam()  { say "[TAMAM] $*"; }
@@ -78,8 +97,13 @@ yedekle(){
 
 # ---------- dagitim ----------
 ID=""; ID_LIKE=""; PRETTY_NAME=""
-# shellcheck disable=SC1091
-[ -r /etc/os-release ] && . /etc/os-release
+if [ -s "$OS_RELEASE" ]; then
+  # shellcheck disable=SC1090
+  . "$OS_RELEASE"
+elif [ -r "$RH_RELEASE" ]; then
+  # EL6'da os-release yok (CentOS/CloudLinux/RHEL/Oracle/Scientific 6)
+  ID=rhel; PRETTY_NAME=$(head -1 "$RH_RELEASE")
+fi
 PRETTY_NAME=${PRETTY_NAME:-bilinmiyor}
 case " $ID $ID_LIKE " in
   *" rhel "*|*" centos "*|*" fedora "*|*" ol "*|*" almalinux "*|*" rocky "*|*" cloudlinux "*) AILE=el ;;
@@ -87,6 +111,11 @@ case " $ID $ID_LIKE " in
   *suse*|*" sles "*) AILE=suse ;;
   *) AILE="" ;;
 esac
+# EL6: systemd yok + "release 6.x". EL5 ve oncesi (dracut yok) desteklenmez.
+if [ "$AILE" = el ] && [ ! -d /run/systemd/system ] && grep -qE 'release 6([. ]|$)' "$RH_RELEASE" 2>/dev/null; then
+  EL6=1
+  MODS="virtio_pci virtio_scsi virtio_blk"
+fi
 
 # ---------- kernel / initramfs ----------
 kerneller(){
@@ -156,7 +185,10 @@ kontrol_initrd(){
     e=$(initrd_eksik "$k")
     if [ "$e" = IMAJ_YOK ]; then uyari "kernel $k: initramfs imaji yok ($(initrd_yolu "$k")); bu kernel'le acilis denenmemeli"; continue; fi
     l=$(initrd_link_eksik "$k")
-    [ -n "$e" ] && eksik "kernel $k: initramfs'te eksik surucu: $e"
+    case $e in
+      *"virtio_scsi(kernel'de-yok)"*) eksik "kernel $k: initramfs'te eksik surucu: $e (virtio_scsi bu cekirdekte hic yok: bu kernel'le Proxmox'ta disk sata0 secilmeli)" ;;
+      ?*) eksik "kernel $k: initramfs'te eksik surucu: $e" ;;
+    esac
     [ -n "$l" ] && eksik "kernel $k: initramfs'te ad sabitleme dosyasi yok: $l (virtio_net initramfs'te yuklenip adi ens18 yapar, diskteki .link sonra uygulanmaz -> Proxmox'ta ag gelmez; --uygula initramfs'i yeniler)"
     [ -z "$e$l" ] && n=$((n + 1))
   done
@@ -259,6 +291,62 @@ kontrol_link(){
   done <<< "$liste"
 }
 
+# ---------- ag (EL6: udev 70-persistent-net.rules + ifcfg) ----------
+# EL6'da systemd .link yok; ad, kok diskteki udev kuralinda MAC'e gore verilir. 2026-12-18 27079-33209: kural
+# MAC'e bagliydi (DRIVERS=="?*"); kart daha once vmxnet3 -> e1000 degismis, ayni kuralla eth0 kalmisti; Proxmox'ta
+# virtio_net ile de eth0 oldu, ag ilk acilista geldi. Kural belirli bir surucuye bagliysa (DRIVERS=="e1000")
+# virtio_net'te eslesmez; ifcfg'deki HWADDR MAC'ten farkliysa ifup arayuzu acmaz.
+udev_kural(){ # $1 mac -> bu MAC'i iceren etkin kural satir(lar)i
+  [ -r "$UDEV_NET" ] || return 0
+  grep -v '^[[:space:]]*#' "$UDEV_NET" | grep -iF "ATTR{address}==\"$1\""
+}
+kontrol_el6ag(){
+  local n mac drv liste s ad dr f hw
+  liste=$(nic_liste)
+  [ -n "$liste" ] || { eksik "fiziksel ag arayuzu bulunamadi"; return; }
+  while read -r n mac drv; do
+    [ -n "$n" ] || continue
+    s=$(udev_kural "$mac")
+    ad=$(printf '%s\n' "$s" | sed -n 's/.*NAME="\([^"]*\)".*/\1/p' | head -1)
+    dr=$(printf '%s\n' "$s" | grep -o 'DRIVERS=="[^"]*"' | head -1)
+    if [ -z "$s" ]; then
+      eksik "$n ($mac, $drv): $UDEV_NET'te bu MAC'in kurali yok (Proxmox'ta ad degisebilir; --uygula ekler)"
+    elif [ "$(printf '%s\n' "$s" | wc -l)" -gt 1 ]; then
+      eksik "$n ($mac): $UDEV_NET'te bu MAC icin birden cok kural var; birini birak"
+    elif [ "$ad" != "$n" ]; then
+      eksik "$n ($mac): kuraldaki ad '$ad', su anki ad $n -> Proxmox'ta '$ad' olur; kurali ya da ifcfg'yi duzelt"
+    elif [ -n "$dr" ] && [ "$dr" != 'DRIVERS=="?*"' ] && [ "$dr" != 'DRIVERS=="*"' ]; then
+      eksik "$n ($mac): kural surucuye bagli ($dr), virtio_net'te eslesmez -> $UDEV_NET'te bu satirda $dr yerine DRIVERS==\"?*\" yaz"
+    else
+      tamam "$n ($mac, $drv): udev kurali MAC'e bagli, surucuden bagimsiz ($UDEV_NET)"
+    fi
+    f=$IFCFG_DIR/ifcfg-$n
+    if [ ! -r "$f" ]; then bilgi "$n: $f yok (ayar baska dosyada olabilir)"; continue; fi
+    hw=$(sed -n 's/^[[:space:]]*HWADDR=["'"'"']\{0,1\}\([0-9A-Fa-f:]*\).*/\1/p' "$f" | tail -1 | tr 'A-F' 'a-f')
+    if [ -z "$hw" ]; then bilgi "$f: HWADDR yok (ad udev kuralindan gelir)"
+    elif [ "$hw" = "$mac" ]; then tamam "$f: HWADDR karttaki MAC ile ayni"
+    else eksik "$f: HWADDR=$hw, karttaki MAC $mac -> ifup arayuzu acmaz; HWADDR'i duzelt"
+    fi
+  done <<< "$liste"
+}
+duzelt_el6ag(){
+  local n mac drv liste
+  liste=$(nic_liste)
+  while read -r n mac drv; do
+    [ -n "$n" ] || continue
+    [ -n "$(udev_kural "$mac")" ] && continue
+    if [ -r "$UDEV_NET" ] && grep -v '^[[:space:]]*#' "$UDEV_NET" | grep -qF "NAME=\"$n\""; then
+      hata "$UDEV_NET: $n adi baska bir MAC'e verilmis; $mac icin kural eklenmedi, elle duzelt"; continue
+    fi
+    yedekle "$UDEV_NET"
+    mkdir -p "$(dirname "$UDEV_NET")"
+    printf '%s\n' \
+      "# esx-gocu-hazirlik $ZAMAN: ESXi->Proxmox gocunde $n adi MAC'e bagli kalsin (surucu $drv -> virtio_net)" \
+      "SUBSYSTEM==\"net\", ACTION==\"add\", DRIVERS==\"?*\", ATTR{address}==\"$mac\", ATTR{type}==\"1\", KERNEL==\"eth*\", NAME=\"$n\"" \
+      >> "$UDEV_NET" && yap "$UDEV_NET: $n = $mac kurali eklendi"
+  done <<< "$liste"
+}
+
 nm_aktif(){ command -v nmcli >/dev/null 2>&1 && systemctl is-active -q NetworkManager 2>/dev/null; }
 nm_deger(){ # $1 uuid, $2 alan -> deger ("--" bos sayilir)
   local v
@@ -309,6 +397,7 @@ duzelt_nm(){
 swap_discardsiz(){ awk '$0 !~ /^[[:space:]]*#/ && NF >= 3 && $3 == "swap" && (NF < 4 || $4 !~ /(^|,)discard(=|,|$)/)' "$FSTAB"; }
 kontrol_swap(){
   if [ -z "$(awk '$0 !~ /^[[:space:]]*#/ && $3 == "swap"' "$FSTAB")" ]; then bilgi "fstab'da swap yok"; return; fi
+  if [ "$EL6" = 1 ]; then bilgi "EL6: swap satirina discard eklenmez (EL6 swapon'da sinanmadi)"; return; fi
   local s; s=$(swap_discardsiz)
   if [ -z "$s" ]; then tamam "fstab swap satirlarinda discard var"
   else eksik "fstab swap satirinda discard yok: $(echo "$s" | tr -s ' \t' ' ' | paste -sd ';' -)"; fi
@@ -371,13 +460,17 @@ kontrol_swapaygit(){
     [ -n "$s" ] || continue
     n=$((n + 1))
     aygit_var "$s" && continue
+    if [ "$EL6" = 1 ]; then
+      uyari "fstab swap $s: aygit diskte yok (EL6'da acilisi bekletmez, yalniz swapon hata verir); bolum gercekten yoksa satiri # ile kapat"
+      continue
+    fi
     case ",$o," in
       *,nofail,*) uyari "fstab swap $s: aygit diskte yok (nofail var, acilisi bekletmez); satiri # ile kapatmak iyi olur" ;;
       *) eksik "fstab swap $s: aygit diskte YOK -> systemd her acilista 90 sn bekler (sonra yeni oturum/timer'larda da). Swap kullanilmiyorsa $FSTAB'da bu satiri # ile kapat + systemctl daemon-reload (bolum gercekten silindiyse; gerekirse ayni UUID ile: mkswap -U <uuid> <bolum>)" ;;
     esac
   done < <(awk '$0 !~ /^[[:space:]]*#/ && NF >= 3 && $3 == "swap" {print $1, $2, $3, $4}' "$FSTAB")
   if command -v grubby >/dev/null 2>&1; then
-    duz="grubby --update-kernel=ALL --remove-args=\"resume=%s\" + $GRUBDEF'dan sil"
+    duz="grubby --update-kernel=ALL --remove-args=\"resume=%s\"$([ -r "$GRUBDEF" ] && echo " + $GRUBDEF'dan sil")"
   else
     duz="$GRUBDEF'dan sil + update-grub (Debian/Ubuntu: $IRT_RESUME'da RESUME=none + update-initramfs -u -k all)"
   fi
@@ -389,10 +482,11 @@ kontrol_swapaygit(){
     eksik "resume=$r: aygit diskte YOK -> acilista bekleme (initramfs) olabilir. Duzeltme: $(printf "$duz" "$r")"
   done
   if command -v lvs >/dev/null 2>&1; then
-    for r in $(kcmd_parcalari | sed -n 's/^rd\.lvm\.lv=//p' | sort -u); do
+    # rd.lvm.lv= (EL7+) ve rd_LVM_LV= (EL6 dracut'unun eski yazimi)
+    for r in $(kcmd_parcalari | grep -E '^(rd\.lvm\.lv|rd_LVM_LV)=' | sort -u); do
       n=$((n + 1))
-      lvs "$r" >/dev/null 2>&1 && continue
-      eksik "rd.lvm.lv=$r: LV yok -> initramfs bu LV'yi bekler. Cekirdek satirindan cikar ($(command -v grubby >/dev/null 2>&1 && echo "grubby --update-kernel=ALL --remove-args=rd.lvm.lv=$r + $GRUBDEF'dan sil" || echo "$GRUBDEF'dan sil + update-grub"))"
+      lvs "${r#*=}" >/dev/null 2>&1 && continue
+      eksik "$r: LV yok -> initramfs bu LV'yi bekler. Cekirdek satirindan cikar ($(command -v grubby >/dev/null 2>&1 && echo "grubby --update-kernel=ALL --remove-args=$r$([ -r "$GRUBDEF" ] && echo " + $GRUBDEF'dan sil")" || echo "$GRUBDEF'dan sil + update-grub"))"
     done
   fi
   if [ "$n" -gt 0 ] && [ "$EKSIK" = "$e0" ] && [ "$UYARI" = "$u0" ]; then
@@ -403,8 +497,38 @@ kontrol_swapaygit(){
 
 # ---------- qemu-guest-agent ----------
 qga_var(){ command -v qemu-ga >/dev/null 2>&1 || [ -x /usr/bin/qemu-ga ] || [ -x /usr/sbin/qemu-ga ]; }
+qga6_acilista(){ chkconfig --list qemu-ga 2>/dev/null | grep -q '3:on'; }
 # Acilisi/agi etkilemez; EOL dagitimlarda (CentOS 7/8) depo olmadigi icin kurulamayabilir -> UYARI
-kontrol_qga(){ if qga_var; then tamam "qemu-guest-agent kurulu"; else uyari "qemu-guest-agent kurulu degil (acilisi etkilemez; Proxmox'tan duzgun kapatma ve fstrim icin gerekli)"; fi; }
+kontrol_qga(){
+  if ! qga_var; then uyari "qemu-guest-agent kurulu degil (acilisi etkilemez; Proxmox'tan duzgun kapatma ve fstrim icin gerekli)"
+  elif [ "$EL6" = 1 ] && ! qga6_acilista; then uyari "qemu-guest-agent kurulu ama acilista baslamiyor (chkconfig qemu-ga on; --uygula yapar)"
+  else tamam "qemu-guest-agent kurulu$([ "$EL6" = 1 ] && echo ', acilista baslar (VMware'"'"'de calismaz, normal)')"
+  fi
+}
+# EL6: depolar kapali (mirror.centos.org'da EL6 yok). vault'taki son paket SHA256 ile dogrulanip kurulur;
+# /root'ta ayni adla hazir duruyorsa (internetsiz VM: baska yerden kopyalanir) o kullanilir. 2026-12-18 27079-33209
+# (CentOS 6.8): bagimlilik istemeden kuruldu; Proxmox'ta 0.12.1 ping, guest-fstrim, fsfreeze, ag bilgisi calisti.
+qga6_kur(){
+  local d p s yerel=${QGA6_YEREL:-/root/${QGA6_URL##*/}} rc
+  [ "$(uname -m)" = x86_64 ] || { echo "esx-gocu: EL6 $(uname -m) icin arsiv paketi tanimli degil, elle kur"; return 1; }
+  d=$(mktemp -d /tmp/esx-gocu-qga.XXXXXX) || return 1
+  p=$d/${QGA6_URL##*/}
+  if [ -s "$yerel" ]; then
+    cp "$yerel" "$p"; echo "esx-gocu: yerel paket: $yerel"
+  elif command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 300 -o "$p" "$QGA6_URL"
+  else
+    wget -q -T 300 -O "$p" "$QGA6_URL"
+  fi
+  s=$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1)
+  if [ "$s" != "$QGA6_SHA" ]; then
+    echo "esx-gocu: paket indirilemedi ya da SHA256 uyusmadi (${s:-dosya yok}); elle: $QGA6_URL -> $yerel, sonra yeniden --uygula"
+    rm -rf "$d"; return 1
+  fi
+  yum --disablerepo='*' -y localinstall "$p"; rc=$?
+  rm -rf "$d"
+  [ "$rc" = 0 ] && chkconfig qemu-ga on
+}
 # Destek suresi biten surumde (or. Debian 11, LTS 2026-08-31'de bitti) aynadaki guvenlik dizini donmus halde
 # kalir ama paket dosyalari archive'a tasinir -> apt 404 alir (2026-12-17 VM 139: bullseye-security dizini
 # qemu-guest-agent 5.2+dfsg-11+deb11u5 diyor, deb.debian.org'da 404, archive.debian.org'da var).
@@ -431,10 +555,16 @@ qga_arsivden(){
   apt-get install -y qemu-guest-agent
 }
 duzelt_qga(){
-  qga_var && return
+  if qga_var; then
+    if [ "$EL6" = 1 ] && ! qga6_acilista; then
+      if chkconfig qemu-ga on >>"$R" 2>&1; then yap "chkconfig qemu-ga on"; else hata "chkconfig qemu-ga on basarisiz"; fi
+    fi
+    return
+  fi
   yap "qemu-guest-agent kuruluyor"
   case $AILE in
-    el) if command -v dnf >/dev/null 2>&1; then dnf -y install qemu-guest-agent; else yum -y install qemu-guest-agent; fi ;;
+    el) if [ "$EL6" = 1 ]; then qga6_kur
+        elif command -v dnf >/dev/null 2>&1; then dnf -y install qemu-guest-agent; else yum -y install qemu-guest-agent; fi ;;
     # NEEDRESTART_*: Ubuntu 22.04+ needrestart, apt sonrasi eski kutuphane kullanan servisleri
     # (or. containerd) kendiliginden yeniden baslatiyordu (2026-11-30 gorildu). Yalniz listelesin.
     deb) export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
@@ -445,7 +575,7 @@ duzelt_qga(){
     suse) zypper -n in qemu-guest-agent ;;
   esac </dev/null >>"$R" 2>&1 || {
     hata "qemu-guest-agent kurulamadi; son hata satirlari (tamami raporda):"
-    grep -E '^(E|Err):|Error|No package|Cannot find' "$R" | tail -4 | sed 's/^/       /'
+    grep -E '^(E|Err):|Error|No package|Cannot find|^esx-gocu:' "$R" | tail -4 | sed 's/^/       /'
   }
 }
 
@@ -466,7 +596,8 @@ kontrol_lvm(){
   elif [ -e "$LVMDEV.esx-gocu-yedek" ]; then
     tamam "LVM devices file kenarda. Proxmox'ta acildiktan sonra: vgimportdevices -a && initramfs yenile"
   fi
-  f=$(lvmconfig devices/filter devices/global_filter 2>/dev/null | xargs)
+  # EL6'nin eski lvm2'sinde lvmconfig olmayabilir: lvm dumpconfig ayni bilgiyi verir
+  f=$({ lvmconfig devices/filter devices/global_filter 2>/dev/null || lvm dumpconfig devices/filter devices/global_filter 2>/dev/null; } | xargs)
   [ -n "$f" ] && uyari "lvm.conf filtresi var; by-id/by-path ya da VMware'e ozel ad iceriyorsa Proxmox'ta PV gorulmez: $f"
 }
 duzelt_lvm(){
@@ -482,8 +613,11 @@ duzelt_lvm(){
 }
 
 # ---------- cloud-init ----------
+# EL6 cloud-init (0.7.x) /etc/cloud/cloud-init.disabled'i tanimaz; SysV servisleri kapatilir
+ci6_servisler(){ local s; for s in cloud-init-local cloud-init cloud-config cloud-final; do chkconfig --list "$s" 2>/dev/null | grep -q ':on' && echo "$s"; done; return 0; }
 ci_etkin(){
   command -v cloud-init >/dev/null 2>&1 || return 1
+  if [ "$EL6" = 1 ]; then [ -n "$(ci6_servisler)" ]; return; fi
   [ -e /etc/cloud/cloud-init.disabled ] && return 1
   grep -qw 'cloud-init=disabled' /proc/cmdline && return 1
   return 0
@@ -494,6 +628,13 @@ kontrol_ci(){
 }
 duzelt_ci(){
   ci_etkin || return
+  if [ "$EL6" = 1 ]; then
+    local s
+    for s in $(ci6_servisler); do
+      if chkconfig "$s" off >>"$R" 2>&1; then yap "chkconfig $s off (geri almak: chkconfig $s on)"; else hata "chkconfig $s off basarisiz"; fi
+    done
+    return
+  fi
   touch /etc/cloud/cloud-init.disabled && yap "/etc/cloud/cloud-init.disabled olusturuldu (geri almak: dosyayi sil)"
 }
 
@@ -539,21 +680,44 @@ bilgi_blok(){
   say "    NIC (ad mac surucu):"; nic_liste | sed 's/^/      /' | tee -a "$R"
   ip -4 -o addr show scope global 2>/dev/null | awk '{print "    IP " $2 " " $4}' | tee -a "$R"
   cikti ip route show default
-  cikti lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,DISC-GRAN
+  # EL6'nin lsblk'sinde DISC-* sutunlari olmayabilir
+  if lsblk -o DISC-GRAN >/dev/null 2>&1; then cikti lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,DISC-GRAN
+  else cikti lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT; fi
   cikti df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay
   cikti cat /proc/swaps
   if rpm -q open-vm-tools >/dev/null 2>&1 || dpkg -s open-vm-tools >/dev/null 2>&1; then
     bilgi "open-vm-tools kurulu: KVM'de calismaz, zarari yok; Proxmox'a gectikten sonra kaldirilabilir"
+  elif [ -e /etc/vmware-tools/locations ]; then
+    # tar ile kurulmus eski VMware Tools (27079-33209'da vardi); acilista servis olarak baslar
+    bilgi "VMware Tools (tar kurulumu) var: KVM'de calismaz; Proxmox'a gectikten sonra vmware-uninstall-tools.pl ile kaldir ya da en azindan $([ "$EL6" = 1 ] && echo 'chkconfig vmware-tools off' || echo 'servisini kapat')"
   fi
 }
 
 # ---------- trim ----------
 trim_yap(){
   say "--- trim (Storage vMotion oncesi) ---"
-  local n dev typ size used prio avail
-  n=$(lsblk -dnbo DISC-GRAN,TYPE 2>/dev/null | awk '$2 == "disk" && $1 > 0' | wc -l)
+  local n dev typ size used prio avail d g m
+  if lsblk -o DISC-GRAN >/dev/null 2>&1; then
+    n=$(lsblk -dnbo DISC-GRAN,TYPE 2>/dev/null | awk '$2 == "disk" && $1 > 0' | wc -l)
+  else
+    # EL6 lsblk'sinde DISC-GRAN yok: ayni deger sysfs'te
+    n=0
+    for d in /sys/block/*; do
+      [ -e "$d/device" ] || continue
+      g=$(cat "$d/queue/discard_granularity" 2>/dev/null)
+      [ "${g:-0}" -gt 0 ] && n=$((n + 1))
+    done
+  fi
   if [ "$n" -eq 0 ]; then
     uyari "VMware disk(ler)e UNMAP gecirmiyor (DISC-GRAN 0): trim etkisiz, Storage vMotion VMFS'te ayrilmis tum bloklari kopyalar"
+    return
+  fi
+  if [ "$EL6" = 1 ]; then
+    # EL6 fstrim'de -a yok
+    for m in $(awk '$3 == "ext4" || $3 == "xfs" {print $2}' /proc/mounts | sort -u); do
+      yap "fstrim -v $m"; cikti fstrim -v "$m"
+    done
+    bilgi "EL6: swap'a discard eklenmedigi icin swap alani bosaltilmadi"
     return
   fi
   yap "fstrim -av"; cikti fstrim -av
@@ -584,23 +748,32 @@ trim_yap(){
 : > "$R"
 say "=== esx-gocu-hazirlik | $(date '+%F %T') | $(hostname) | $PRETTY_NAME | kernel $(uname -r) | mod: $([ "$UYGULA" = 1 ] && echo uygula || echo kontrol)$([ "$TRIM" = 1 ] && echo ' +trim') ==="
 if [ -z "$AILE" ]; then eksik "desteklenmeyen dagitim (ID=$ID ID_LIKE=$ID_LIKE): elle hazirla"; exit 2; fi
-if [ ! -d /run/systemd/system ]; then eksik "systemd yok (EL6 gibi eski sistem): bu betik desteklemiyor, elle hazirla"; exit 2; fi
+if [ ! -d /run/systemd/system ] && [ "$EL6" = 0 ]; then eksik "systemd yok (Ubuntu 14.04, Debian 7, EL5 gibi eski sistem): bu betik desteklemiyor, elle hazirla"; exit 2; fi
+[ "$EL6" = 1 ] && bilgi "EL6 kipi: systemd yok; ag udev 70-persistent-net + ifcfg ile, ajan vault arsivinden (--help)"
 
 if [ "$UYGULA" = 1 ]; then
   say "--- duzeltmeler ---"
   duzelt_ci
   duzelt_lvm
-  duzelt_link
-  duzelt_nm
-  duzelt_swap
+  if [ "$EL6" = 1 ]; then
+    duzelt_el6ag
+  else
+    duzelt_link
+    duzelt_nm
+    duzelt_swap
+  fi
   duzelt_qga
   duzelt_initrd
 fi
 
 say "--- kontroller ---"
 kontrol_initrd
-kontrol_link
-kontrol_nm
+if [ "$EL6" = 1 ]; then
+  kontrol_el6ag
+else
+  kontrol_link
+  kontrol_nm
+fi
 kontrol_swap
 kontrol_swapaygit
 kontrol_qga
