@@ -24,6 +24,7 @@
 #     iptables "-i ens192" kurallari eski ada bagli. NetworkManager varsa baglantiyi ayrica MAC'e baglar.
 #     .link initramfs'te yoksa initramfs'i yeniden olusturur (yoksa ad initramfs'te ens18 olur; VM 147).
 #  3. qemu-guest-agent kurar (Proxmox'ta duzgun kapatma, fstrim, IP gorunumu).
+#     Paket aynadan kalkmissa arsivden (archive.debian.org / old-releases.ubuntu.com) kurar; sources.list degismez.
 #  4. fstab'daki swap satirlarina discard ekler (swap alani thin diskte yer tutmasin).
 #  5. LVM devices file (/etc/lvm/devices/system.devices) varsa kenara alir. Sebep: dosya diski VMware
 #     kimligiyle tanir; Proxmox'ta kimlik degisir, LVM diski gormez, sistem acilmaz.
@@ -554,6 +555,37 @@ qga_arsivden(){
   [ "$iner" = 1 ] || { echo "esx-gocu: arsiv aynalarinda da bulunamadi"; return 1; }
   apt-get install -y qemu-guest-agent
 }
+# Surumun dists/ dizini aynadan tamamen kalkmissa (2026-12-23 VM 166, Debian 10 buster: deb.debian.org'da
+# dists/buster 404) apt-get update dizin alamaz -> "Unable to locate package"; qga_arsivden de dizine dayandigi
+# icin bos doner. Gecici kaynak listesiyle arsiv aynasindan kurar: liste ve dizinler mktemp klasorunde,
+# sistemin sources.list'i ve /var/lib/apt/lists'i degismez (pkgcache dosyaya yazilmaz). Release imzasi yine
+# denetlenir (trusted=yes yok); yalniz arsivdeki Release'lerin suresi doldugu icin Check-Valid-Until kapali.
+# --no-remove: kurulum bir paketi kaldiracaksa apt durur. Yalniz paket hic bir dizinde yoksa calisir.
+qga_arsiv_liste(){
+  local cn v g t rc
+  apt-cache show qemu-guest-agent >/dev/null 2>&1 && { echo "esx-gocu: paket dizinde var, arsiv listesi denenmedi"; return 1; }
+  cn=${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}
+  # Debian 8: os-release'de VERSION_CODENAME yok, VERSION="8 (jessie)"
+  if [ -z "$cn" ]; then v=${VERSION:-}; v=${v#*(}; [ "$v" != "${VERSION:-}" ] && cn=${v%%)*}; fi
+  cn=$(printf '%s' "$cn" | tr 'A-Z' 'a-z' | cut -d' ' -f1)
+  case $cn in ""|*[!a-z]*) echo "esx-gocu: surum kod adi bulunamadi, arsiv listesi kurulamadi"; return 1 ;; esac
+  case $ID in debian|ubuntu) ;; *) echo "esx-gocu: $ID icin arsiv listesi tanimli degil"; return 1 ;; esac
+  t=$(mktemp -d /tmp/esx-gocu-apt.XXXXXX) || return 1
+  mkdir -p "$t/lists/partial" "$t/parts"
+  case $ID in
+    debian) case $cn in jessie|stretch|buster) g="$cn/updates" ;; *) g="$cn-security" ;; esac
+            printf 'deb http://archive.debian.org/debian %s main\ndeb http://archive.debian.org/debian %s-updates main\ndeb http://archive.debian.org/debian-security %s main\n' "$cn" "$cn" "$g" ;;
+    ubuntu) printf 'deb http://old-releases.ubuntu.com/ubuntu %s main universe\ndeb http://old-releases.ubuntu.com/ubuntu %s-updates main universe\ndeb http://old-releases.ubuntu.com/ubuntu %s-security main universe\n' "$cn" "$cn" "$cn" ;;
+  esac > "$t/arsiv.list"
+  echo "esx-gocu: paket dizinde yok, gecici arsiv listesiyle kuruluyor:"; sed 's/^/esx-gocu:   /' "$t/arsiv.list"
+  set -- -o Dir::Etc::sourcelist="$t/arsiv.list" -o Dir::Etc::sourceparts="$t/parts" -o Dir::State::Lists="$t/lists" \
+         -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o Acquire::Check-Valid-Until=false
+  apt-get "$@" update || echo "esx-gocu: arsiv listesinde hata veren depo var, yine de kuruluyor"
+  apt-get "$@" install -y --no-remove qemu-guest-agent; rc=$?
+  rm -rf "$t"
+  [ "$rc" = 0 ] && echo "esx-gocu: arsiv listesiyle kuruldu ($ID $cn)"
+  return "$rc"
+}
 duzelt_qga(){
   if qga_var; then
     if [ "$EL6" = 1 ] && ! qga6_acilista; then
@@ -571,7 +603,7 @@ duzelt_qga(){
          # apt-get update bir ek depo bozuksa (or. Release 404) hata koduyla cikar ama diger depolarin listesini
          # yine yeniler -> kurulumu durdurmasin (2026-12-16 VM 139: MariaDB MaxScale buster deposu 404, "&&" yuzunden
          # kurulum hic denenmemisti).
-         apt-get install -y qemu-guest-agent || { apt-get update || echo "esx-gocu: apt-get update hata verdi (bozuk depo?), yine de kuruluyor"; apt-get install -y qemu-guest-agent || qga_arsivden; } ;;
+         apt-get install -y qemu-guest-agent || { apt-get update || echo "esx-gocu: apt-get update hata verdi (bozuk depo?), yine de kuruluyor"; apt-get install -y qemu-guest-agent || qga_arsivden || qga_arsiv_liste; } ;;
     suse) zypper -n in qemu-guest-agent ;;
   esac </dev/null >>"$R" 2>&1 || {
     hata "qemu-guest-agent kurulamadi; son hata satirlari (tamami raporda):"
