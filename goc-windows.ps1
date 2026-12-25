@@ -28,7 +28,7 @@ if ($Kaydet) {
     $v6 = @(Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object PrefixOrigin -eq 'Manual' |
             ForEach-Object { @{ ip = $_.IPAddress; on = [int]$_.PrefixLength } })
     $gw4 = @(Get-NetRoute -InterfaceIndex $i -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object NextHop)
-    $gw6 = @(Get-NetRoute -InterfaceIndex $i -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Where-Object NextHop -ne '::' | ForEach-Object Nex
+    $gw6 = @(Get-NetRoute -InterfaceIndex $i -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Where-Object NextHop -ne '::' | ForEach-Object NextHop)
     $dns4 = @((Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4).ServerAddresses)
     $dns6 = @((Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv6).ServerAddresses | Where-Object { $_ -notlike 'fec0:*' })
     $prof = (Get-NetConnectionProfile -InterfaceIndex $i -ErrorAction SilentlyContinue).NetworkCategory
@@ -87,14 +87,14 @@ if ($Uygula) {
       Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false
       $ilk = $true
       foreach ($a in $k.v4) {
-        if ($ilk -and $k.gw4.Count -gt 0) { New-NetIPAddress -InterfaceIndex $i -IPAddress $a.ip -PrefixLength $a.on -DefaultGateway $k.gw4[0] | Out-Null
+        if ($ilk -and $k.gw4.Count -gt 0) { New-NetIPAddress -InterfaceIndex $i -IPAddress $a.ip -PrefixLength $a.on -DefaultGateway $k.gw4[0] | Out-Null }
         else { New-NetIPAddress -InterfaceIndex $i -IPAddress $a.ip -PrefixLength $a.on | Out-Null }
         $ilk = $false; L "IPv4 $($a.ip)/$($a.on)"
       }
       if ($k.dns4.Count -gt 0) { Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses $k.dns4; L "DNS $($k.dns4 -join ',')" }
       $ilk = $true
       foreach ($a in $k.v6) {
-        if ($ilk -and $k.gw6.Count -gt 0) { New-NetIPAddress -InterfaceIndex $i -IPAddress $a.ip -PrefixLength $a.on -DefaultGateway $k.gw6[0] | Out-Null
+        if ($ilk -and $k.gw6.Count -gt 0) { New-NetIPAddress -InterfaceIndex $i -IPAddress $a.ip -PrefixLength $a.on -DefaultGateway $k.gw6[0] | Out-Null }
         else { New-NetIPAddress -InterfaceIndex $i -IPAddress $a.ip -PrefixLength $a.on | Out-Null }
         $ilk = $false; L "IPv6 $($a.ip)/$($a.on)"
       }
@@ -107,11 +107,11 @@ if ($Uygula) {
     }
     if ($k.profil -in 'Public','Private') {
       Start-Sleep -Seconds 10
-      try { Set-NetConnectionProfile -InterfaceIndex $i -NetworkCategory $k.profil; L "ag profili $($k.profil)" } catch { L "UYARI: ag profili ayarlanama
+      try { Set-NetConnectionProfile -InterfaceIndex $i -NetworkCategory $k.profil; L "ag profili $($k.profil)" } catch { L "UYARI: ag profili ayarlanamadi: $($_.Exception.Message)" }
     }
     if ($k.gw4.Count -gt 0) {
       $ok = $false
-      for ($n = 0; $n -lt 6 -and -not $ok; $n++) { $ok = Test-Connection -ComputerName $k.gw4[0] -Count 1 -Quiet; if (-not $ok) { Start-Sleep -Seconds 5
+      for ($n = 0; $n -lt 6 -and -not $ok; $n++) { $ok = Test-Connection -ComputerName $k.gw4[0] -Count 1 -Quiet; if (-not $ok) { Start-Sleep -Seconds 5 } }
       L "ag gecidi $($k.gw4[0]) ping: $(if ($ok) { 'CEVAP VAR' } else { 'CEVAP YOK' })"
       if (-not $ok) { $hepsiTamam = $false }
     }
