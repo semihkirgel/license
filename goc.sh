@@ -25,6 +25,7 @@
 #     .link initramfs'te yoksa initramfs'i yeniden olusturur (yoksa ad initramfs'te ens18 olur; VM 147).
 #  3. qemu-guest-agent kurar (Proxmox'ta duzgun kapatma, fstrim, IP gorunumu).
 #     Paket aynadan kalkmissa arsivden (archive.debian.org / old-releases.ubuntu.com) kurar; sources.list degismez.
+#     AlmaLinux 8'de imza hatasi verirse yeni AlmaLinux OS 8 anahtarini parmak iziyle dogrulayip ekler.
 #  4. fstab'daki swap satirlarina discard ekler (swap alani thin diskte yer tutmasin).
 #  5. LVM devices file (/etc/lvm/devices/system.devices) varsa kenara alir. Sebep: dosya diski VMware
 #     kimligiyle tanir; Proxmox'ta kimlik degisir, LVM diski gormez, sistem acilmaz.
@@ -77,6 +78,8 @@ UDEV_NET=${UDEV_NET:-/etc/udev/rules.d/70-persistent-net.rules}
 IFCFG_DIR=${IFCFG_DIR:-/etc/sysconfig/network-scripts}
 QGA6_URL=https://vault.centos.org/6.10/updates/x86_64/Packages/qemu-guest-agent-0.12.1.2-2.506.el6_10.8.x86_64.rpm
 QGA6_SHA=a4fd9d13950bd622a0349d761f720561d2837a4d81bba234a59b735b27049627
+ALMA8_URL=https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux
+ALMA8_FPR=BC5EDDCADF502C077F1582882AE81E8ACED7258B
 EKSIK=0; UYARI=0; YENIDEN_INITRD=0; EL6=0
 
 say()    { printf '%s\n' "$*" | tee -a "$R"; }
@@ -586,6 +589,34 @@ qga_arsiv_liste(){
   [ "$rc" = 0 ] && echo "esx-gocu: arsiv listesiyle kuruldu ($ID $cn)"
   return "$rc"
 }
+# AlmaLinux 8 imza alt anahtari (C21AD6EA, birincil 3ABB34F8) 2024-01-12'de doldu; paketler 2023-10'dan beri
+# "AlmaLinux OS 8" anahtariyla (2AE81E8ACED7258B) imzali. Eski almalinux-release'li VM'de dnf "GPG check FAILED"
+# der; almalinux-release'i guncellemek de ayni nedenle olmaz (2026-12-25). Resmi dosyayi indirir, gecici gpg
+# klasorunde parmak izini ALMA8_FPR ile karsilastirir; tutarsa YALNIZ o anahtari rpm'e aktarir (dosyadaki
+# diger anahtarlari degil). Yalniz AlmaLinux 8'de ve anahtar kurulu degilse calisir.
+alma8_anahtar(){
+  local d rc=1
+  [ "$ID" = almalinux ] || return 1
+  case ${VERSION_ID:-} in 8|8.*) ;; *) return 1 ;; esac
+  rpm -q gpg-pubkey-ced7258b >/dev/null 2>&1 && { echo "esx-gocu: AlmaLinux OS 8 anahtari zaten kurulu"; return 1; }
+  command -v gpg >/dev/null 2>&1 || { echo "esx-gocu: gpg yok, AlmaLinux anahtari dogrulanamadi"; return 1; }
+  d=$(mktemp -d /tmp/esx-gocu-gpg.XXXXXX) || return 1
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --max-time 60 -o "$d/indirilen" "$ALMA8_URL"
+  else wget -q -T 60 -O "$d/indirilen" "$ALMA8_URL"; fi
+  if [ ! -s "$d/indirilen" ]; then
+    echo "esx-gocu: AlmaLinux anahtari indirilemedi: $ALMA8_URL"
+  elif ! gpg --homedir "$d" --batch --quiet --import "$d/indirilen" 2>/dev/null \
+       || ! gpg --homedir "$d" --batch --with-colons --fingerprint "$ALMA8_FPR" 2>/dev/null | grep -q "^fpr:.*:$ALMA8_FPR:"; then
+    echo "esx-gocu: indirilen dosyada $ALMA8_FPR parmak izli anahtar yok, ice aktarilmadi"
+  elif gpg --homedir "$d" --batch --armor --export "$ALMA8_FPR" > "$d/alma8.asc" 2>/dev/null && [ -s "$d/alma8.asc" ] \
+       && rpm --import "$d/alma8.asc"; then
+    echo "esx-gocu: AlmaLinux OS 8 anahtari ice aktarildi ($ALMA8_FPR)"; rc=0
+  else
+    echo "esx-gocu: rpm --import basarisiz"
+  fi
+  rm -rf "$d"
+  return "$rc"
+}
 duzelt_qga(){
   if qga_var; then
     if [ "$EL6" = 1 ] && ! qga6_acilista; then
@@ -596,7 +627,9 @@ duzelt_qga(){
   yap "qemu-guest-agent kuruluyor"
   case $AILE in
     el) if [ "$EL6" = 1 ]; then qga6_kur
-        elif command -v dnf >/dev/null 2>&1; then dnf -y install qemu-guest-agent; else yum -y install qemu-guest-agent; fi ;;
+        elif command -v dnf >/dev/null 2>&1; then
+          dnf -y install qemu-guest-agent || { alma8_anahtar && dnf -y install qemu-guest-agent; }
+        else yum -y install qemu-guest-agent; fi ;;
     # NEEDRESTART_*: Ubuntu 22.04+ needrestart, apt sonrasi eski kutuphane kullanan servisleri
     # (or. containerd) kendiliginden yeniden baslatiyordu (2026-11-30 gorildu). Yalniz listelesin.
     deb) export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
